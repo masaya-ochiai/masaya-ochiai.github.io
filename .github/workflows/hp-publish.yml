@@ -1,0 +1,89 @@
+name: HP publish verified head
+run-name: Publish ${{ inputs.expected }}
+on:
+  workflow_dispatch:
+    inputs:
+      expected:
+        type: string
+        required: true
+        description: Exact approved commit to verify and deploy
+permissions:
+  contents: read
+concurrency:
+  group: hp-pages
+  cancel-in-progress: false
+env:
+  HP_ENABLED: ${{ vars.HP_ENABLED }}
+  HP_PAUSED: ${{ vars.HP_PAUSED }}
+  HP_APPROVAL: ${{ vars.HP_APPROVAL }}
+  HP_AUTO_RESTORE: ${{ vars.HP_AUTO_RESTORE }}
+  HP_REVERT_SHA: ${{ vars.HP_REVERT_SHA }}
+  HP_RECOVERY_AUTH: ${{ vars.HP_RECOVERY_AUTH }}
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+  HP_EXPECTED: ${{ inputs.expected }}
+jobs:
+  build:
+    if: github.repository == 'masaya-ochiai/masaya-ochiai.github.io' && github.ref == 'refs/heads/master' && github.event.repository.default_branch == 'master' && vars.HP_ENABLED == 'true' && vars.HP_PAUSED == 'false' && github.run_attempt == 1 && inputs.expected == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.14'
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/hp-check/preflight/requirements.txt
+      - run: python .github/hp-check/preflight/release.py publishable
+      - uses: ./.github/hp-check
+        with:
+          source: ${{ github.workspace }}
+      - run: python .github/hp-check/preflight/release.py publishable
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: ${{ runner.temp }}/html
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: github-pages
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Reject drift immediately before deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq .commit.sha)" = "$GITHUB_SHA"
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+  verify:
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.14'
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/hp-check/preflight/requirements.txt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: |
+          set -euo pipefail
+          cp .github/hp-check/package*.json "$RUNNER_TEMP/"
+          npm ci --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund
+          export NODE_PATH="$RUNNER_TEMP/node_modules"
+          "$NODE_PATH/.bin/playwright" install chromium --only-shell
+          python .github/hp-check/preflight/release.py verify
+          node .github/hp-check/display.cjs --live .
+          python .github/hp-check/preflight/release.py publishable

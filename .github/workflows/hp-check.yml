@@ -1,0 +1,163 @@
+name: HP controlled update
+run-name: hp-${{ inputs.purpose }}-${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      purpose:
+        type: choice
+        options: [connect, weekly, confirm]
+        default: connect
+        required: true
+      request_id:
+        type: string
+        required: true
+        default: manual
+      mode:
+        type: choice
+        options: [dry-run, apply]
+        default: dry-run
+permissions:
+  contents: read
+concurrency:
+  group: hp-update
+  cancel-in-progress: false
+env:
+  HP_ENABLED: ${{ vars.HP_ENABLED }}
+  HP_MODE: ${{ inputs.mode }}
+  HP_PURPOSE: ${{ inputs.purpose }}
+  HP_FIRST_RECORDED_SHA: ${{ vars.HP_FIRST_RECORDED_SHA }}
+  HP_PAUSED: ${{ vars.HP_PAUSED }}
+  HP_APPROVAL: ${{ vars.HP_APPROVAL }}
+  HP_AUTO_RESTORE: ${{ vars.HP_AUTO_RESTORE }}
+  HP_REVERT_SHA: ${{ vars.HP_REVERT_SHA }}
+  HP_RECOVERY_AUTH: ${{ vars.HP_RECOVERY_AUTH }}
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+jobs:
+  prepare:
+    if: github.repository == 'masaya-ochiai/masaya-ochiai.github.io' && github.ref == 'refs/heads/master' && github.event.repository.default_branch == 'master' && vars.HP_ENABLED == 'true' && vars.HP_PAUSED == 'false' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      authorized: ${{ steps.bundle.outputs.authorized }}
+      changed: ${{ steps.audit.outputs.blocked == 'true' && 'false' || steps.bundle.outputs.changed }}
+      digest: ${{ steps.bundle.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.14'
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/hp-check/preflight/requirements.txt
+      - name: Check the original migration fixtures and reject duplicate polling
+        env:
+          REQUEST: ${{ inputs.request_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$REQUEST" == manual || "$REQUEST" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]
+          git clone --quiet --no-hardlinks --no-checkout . "$RUNNER_TEMP/origin"
+          git -C "$RUNNER_TEMP/origin" checkout --quiet --detach 129a63fe29c2bc0bd6c0b782c55cd4f928c0cf1f
+          git -C "$RUNNER_TEMP/origin" remote set-url origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git clone --quiet --no-hardlinks --no-checkout . "$RUNNER_TEMP/released"
+          git -C "$RUNNER_TEMP/released" checkout --quiet -B master 918770625138b7af8d478cf2cb48f1b41cbe62e1
+          git -C "$RUNNER_TEMP/released" remote set-url origin "https://github.com/$GITHUB_REPOSITORY.git"
+          HP_FIXTURE_SITE="$RUNNER_TEMP/origin" HP_RELEASE_FIXTURE="$RUNNER_TEMP/released" python -m unittest discover -s .github/hp-check/preflight
+          python .github/hp-check/preflight/release.py window
+      - name: Read public sources in memory
+        id: audit
+        env:
+          HP_EXCLUSIONS: ${{ secrets.HP_EXCLUSIONS }}
+          HP_MODE: ${{ inputs.mode }}
+          HP_ORCID_WINDOW: open
+          HP_ORCID_PERSONAL: ${{ vars.HP_ORCID_PERSONAL }}
+        run: python .github/hp-check/preflight/prepare.py "$RUNNER_TEMP/hp" --site . --mode cloud
+      - uses: ./.github/hp-check
+        if: steps.audit.outputs.blocked == 'false'
+        with:
+          source: ${{ runner.temp }}/hp/source
+          baseline: ${{ github.workspace }}
+      - id: bundle
+        if: steps.audit.outputs.blocked == 'false'
+        run: python .github/hp-check/preflight/release.py bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hp-trial
+          path: ${{ runner.temp }}/hp/trial.json
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.bundle.outputs.authorized == 'true'
+        with:
+          name: hp-approved
+          path: ${{ runner.temp }}/hp/handoff/
+          if-no-files-found: error
+          retention-days: 1
+  commit:
+    needs: prepare
+    if: inputs.mode == 'apply' && needs.prepare.outputs.authorized == 'true' && vars.HP_PAUSED == 'false'
+    environment: hp-write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: write
+    outputs:
+      sha: ${{ steps.update.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.14'
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/hp-check/preflight/requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: hp-approved
+          path: ${{ runner.temp }}/hp/handoff
+      - id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HP_DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: python .github/hp-check/preflight/release.py commit
+  result:
+    needs: [prepare, commit]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.commit.result == 'success' || (needs.commit.result == 'skipped' &&
+      (inputs.mode == 'dry-run' || needs.prepare.outputs.changed == 'false' || needs.prepare.outputs.authorized == 'false')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.14'
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/hp-check/preflight/requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: hp-trial
+          path: ${{ runner.temp }}/hp
+      - env:
+          HP_MODE: ${{ inputs.mode }}
+          HP_RELEASE_SHA: ${{ needs.commit.outputs.sha }}
+          HP_DEFERRED: ${{ needs.prepare.outputs.changed == 'true' && needs.prepare.outputs.authorized == 'false' }}
+        run: python .github/hp-check/preflight/release.py result
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hp-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hp/result.json
+          if-no-files-found: error
+          retention-days: 3
