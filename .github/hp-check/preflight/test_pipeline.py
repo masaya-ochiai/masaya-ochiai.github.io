@@ -172,7 +172,8 @@ class Pipeline(TestCase):
             GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_SHA=git(site,'rev-parse','HEAD'),
             GITHUB_WORKSPACE=str(site),RUNNER_TEMP=str(root.parent),HP_EXCLUSIONS='[]',HP_MODE='apply',
             HP_ORCID_WINDOW='open',HP_ORCID_PERSONAL='true',GITHUB_RUN_ID='1001',GITHUB_RUN_ATTEMPT='1',
-            HP_ENABLED='true',HP_PAUSED='false',HP_AUTO_RESTORE='new-article-v1')
+            HP_ENABLED='true',HP_PAUSED='false',HP_AUTO_RESTORE='new-article-v1',
+            GITHUB_ACTOR=REPO.split('/')[0],HP_PURPOSE='confirm')
 
     def test_no_rollback_for_network_ambiguous_publisher_or_drift(self):
         rows=deepcopy(self.rows)
@@ -188,6 +189,14 @@ class Pipeline(TestCase):
             self.assertRaises(Hold,proven_breakage,SITE,'a'*40,object(),lambda _:None)
 
     def test_new_article_and_review_file_only_git_publish_failure_then_recovery(self):
+        self.exercise_git(True)
+
+    def test_confirmed_first_release_seals_next_week_and_cannot_replay(self):
+        self.exercise_git(False)
+
+    def exercise_git(self, broken):
+        from release import can_publish
+        import weekly
         self.net.mocked(self)
         previous=os.environ.get('GIT_ALLOW_PROTOCOL')
         if previous is None:
@@ -222,15 +231,40 @@ class Pipeline(TestCase):
                 new=next(r for r in rows.values() if r['doi']==NEW)
                 return {'github':'ok','/publications/':'ok',new['path']:'citation'}
             with patch('audit.git',isolated),patch('release.git',isolated), \
-                 patch('release.publish_request',side_effect=[Hold('deployment'),None]) as publish, \
+                 patch('release.publish_request',side_effect=[Hold('deployment'),None] if broken else [None]) as publish, \
                  patch('release.site_checks',side_effect=checks),patch('release.proven_breakage',
                     side_effect=lambda site,sha:proven_breakage(site,sha,object(),lambda _:None)):
                 r=prepare(local,root,'cloud',env,self.net)
                 self.assertEqual(len(r['diff']['add']),1)
                 self.assertEqual(r['diff']['review'],[['Example Journal',2026]])
                 env['HP_APPROVAL']=env['HP_DIGEST']=bundle(local,root,head)
-                with self.assertRaisesRegex(Hold,'restored-stop'):
+                weekly_env=dict(env,GITHUB_EVENT_NAME='schedule',HP_PURPOSE='weekly',
+                    HP_WEEKLY='monday-v1',HP_CRON=weekly.CRON,
+                    GITHUB_WORKFLOW_REF=REPO+'/.github/workflows/hp-check.yml@refs/heads/master')
+                self.assertRaises(Hold,commit,local,root,head,weekly_env)
+                self.assertRaises(Hold,commit,local,root,head,dict(env,HP_APPROVAL=''))
+                self.assertEqual(git(remote,'rev-parse','master'),head)
+                publish.assert_not_called()
+                if not broken:
+                    revision=commit(local,root,head,env)
+                    self.assertEqual(git(remote,'rev-parse','master'),revision)
+                    publish.assert_called_once_with(revision)
+                    self.assertRaises(Hold,commit,local,root,head,env)
+                    weekly_env.update(HP_APPROVAL='continuous-v1')
+                    self.assertRaises(Hold,can_publish,local,revision,'f'*64,weekly_env)
+                    weekly_env.update(HP_FIRST_RECORDED_SHA=revision)
+                    self.assertTrue(can_publish(local,revision,'f'*64,weekly_env))
+                    trial=json.loads((root/'trial.json').read_text())
+                    report=weekly.outcome(dict(env,PREPARATION='success',WRITER='success',
+                        SUMMARY=weekly.summarize(trial,env['GITHUB_RUN_ID']),HP_RELEASE_SHA=revision,
+                        HP_RESTORED='',BLOCKED='false',AUTHORIZED='true',CHANGED='true'),head,self.fail)
+                    published=weekly.decode(report)
+                    self.assertEqual((published['revision'],published['added']),(revision,2))
+                    self.assertNotIn('Example',report)
+                    return
+                with self.assertRaisesRegex(Hold,'restored-stop') as error:
                     commit(local,root,head,env)
+                self.assertEqual(error.exception.revision,git(remote,'rev-parse','master'))
                 self.assertEqual(publish.call_count,2)
                 self.assertEqual(git(local,'rev-parse','HEAD^{tree}'),git(local,'rev-parse',head+'^{tree}'))
                 self.assertEqual(git(local,'rev-parse','HEAD^^'),head)

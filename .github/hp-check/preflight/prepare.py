@@ -9,6 +9,7 @@ from audit import audit, git, packet
 from render import stage
 from catalog import baseline
 from confirmed import protect
+import weekly
 from sources import REPO, Public, require, Hold, DOIS, current_site
 
 def dump(path,obj):
@@ -18,7 +19,8 @@ def dump(path,obj):
 
 def cloud_settings(env,site,out):
     require(env.get('GITHUB_ACTIONS')=='true' and env.get('GITHUB_REPOSITORY')==REPO and
-            env.get('GITHUB_REF')=='refs/heads/master' and env.get('GITHUB_EVENT_NAME')=='workflow_dispatch' and
+            env.get('GITHUB_REF')=='refs/heads/master' and
+            (env.get('GITHUB_EVENT_NAME')=='workflow_dispatch' or weekly.scheduled(env)) and
             env.get('GITHUB_SHA')==git(site,'rev-parse','HEAD') and
             site==Path(env['GITHUB_WORKSPACE']).resolve() and
             out.is_relative_to(Path(env['RUNNER_TEMP']).resolve()),'cloud')
@@ -88,9 +90,13 @@ if __name__=='__main__':
     try:
         result=prepare(args.site,args.out,args.mode)
         if args.mode=='cloud':
+            trial=json.loads((args.out/'trial.json').read_text(encoding='utf8'))
+            summary=weekly.summarize(trial,os.environ['GITHUB_RUN_ID'])
             with open(os.environ['GITHUB_OUTPUT'],'a') as f:
                 print('blocked='+str(result['outcome']=='blocked').lower(),file=f)
-        print(json.dumps(result['projection']))
+                print('summary='+summary,file=f)
+        else:
+            print(json.dumps(result['projection']))
     except Hold as e:
         raise SystemExit('Stopped: '+str(e)) from None
     except Exception:

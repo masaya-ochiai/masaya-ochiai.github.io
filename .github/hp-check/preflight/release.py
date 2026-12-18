@@ -14,6 +14,7 @@ from catalog import baseline, site_checks, norm
 from plan import parse_article, FIELDS
 from prepare import dump
 from confirmed import protect
+import weekly
 from render import inventory, LIST, SERVICE, MAP
 from sources import REPO, Public, require, Hold
 
@@ -38,11 +39,16 @@ def approve(m,head,files,approval):
     check_manifest(m,head,files)
     require(files and approval in (digest(m),'continuous-v1'),'unapproved')
 
-def trusted(env,head):
+def trusted(env,head,step=None):
+    manual=env.get('GITHUB_EVENT_NAME')=='workflow_dispatch'
+    scheduled=step in ('window','bundle','commit','result') and weekly.scheduled(env)
     require(env.get('GITHUB_ACTIONS')=='true' and env.get('GITHUB_REPOSITORY')==REPO and
-            env.get('GITHUB_REF')=='refs/heads/master' and env.get('GITHUB_EVENT_NAME')=='workflow_dispatch'
+            env.get('GITHUB_REF')=='refs/heads/master' and (manual or scheduled)
             and env.get('GITHUB_SHA')==head and SHA.fullmatch(head) and env.get('HP_ENABLED')=='true' and
             env.get('HP_PAUSED')=='false' and env.get('GITHUB_RUN_ATTEMPT')=='1','inactive')
+    if step in ('window','bundle','commit','result'):
+        require(scheduled or (manual and env.get('HP_PURPOSE') in ('connect','confirm') and
+                env.get('GITHUB_ACTOR')==OWNER and env.get('HP_MODE') in ('apply','dry-run')),'trigger')
 
 def gh(path,body=None):
     require(path.startswith('/actions/'),'api')
@@ -220,7 +226,9 @@ def send(site,head,change,message,approval=None):
     return sha
 
 def commit(site,root,head,env,rollback=False):
-    trusted(env,head)
+    trusted(env,head,'rollback' if rollback else 'commit')
+    if not rollback:
+        require(env.get('HP_MODE')=='apply' and can_publish(site,head,env['HP_DIGEST'],env),'first-release')
     current(site,head)
     def change(*args):
         subprocess.run(['git','-C',str(site),*args],capture_output=True,check=True,timeout=90)
@@ -258,9 +266,14 @@ def commit(site,root,head,env,rollback=False):
         restored=send(site,sha,change,msg)
         publish_request(restored)
         current(site,restored)
-        raise Hold('restored-stop') from None
+        raise Restored(restored) from None
     current(site,sha)
     return sha
+
+class Restored(Hold):
+    def __init__(self,revision):
+        super().__init__('restored-stop')
+        self.revision=revision
 
 def publishable(site,head,env):
     trusted(env,head)
@@ -286,14 +299,16 @@ def main():
     env=os.environ
     site=Path.cwd()
     head=git(site,'rev-parse','HEAD')
-    trusted(env,head)
+    trusted(env,head,args.step)
     root=Path(env['RUNNER_TEMP'])/'hp'
     require(site.resolve()==Path(env['GITHUB_WORKSPACE']).resolve() and not root.resolve().is_relative_to(site),'workspace')
     if args.step=='window':
         now=dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
-        day=(now.date()-dt.timedelta(days=7)).isoformat()
-        window(gh('/actions/workflows/hp-check.yml/runs?branch=master&event=workflow_dispatch&per_page=100&created=%3E%3D'+day),
-               env['GITHUB_RUN_ID'],now,env['HP_PURPOSE'],env['REQUEST'])
+        day=(now.date()-dt.timedelta(days=15)).isoformat()
+        runs=gh('/actions/workflows/hp-check.yml/runs?branch=master&per_page=100&created=%3E%3D'+day)
+        started=weekly.history(runs,env,now,gh)
+        with open(env['GITHUB_OUTPUT'],'a') as f:
+            print('started='+started,file=f)
     elif args.step=='bundle':
         current(site,head)
         code=bundle(site,root,head)
@@ -304,9 +319,12 @@ def main():
             print('digest='+code,'changed='+str(changed).lower(),sep='\n',file=f)
             print('authorized='+str(authorized).lower(),file=f)
     elif args.step in ('commit','rollback'):
-        if args.step=='commit':
-            require(can_publish(site,head,env['HP_DIGEST'],env),'first-release')
-        sha=commit(site,root,head,env,args.step=='rollback')
+        try:
+            sha=commit(site,root,head,env,args.step=='rollback')
+        except Restored as restored:
+            with open(env['GITHUB_OUTPUT'],'a') as f:
+                print('restored='+restored.revision,file=f)
+            return
         with open(env['GITHUB_OUTPUT'],'a') as f:
             print('sha='+sha,file=f)
     elif args.step=='publishable':
@@ -319,23 +337,15 @@ def main():
         live(site,head,paths=paths)
         current(site,head)
     else:
-        trial=json.loads((root/'trial.json').read_text())
-        require(trial['run_id']==env['GITHUB_RUN_ID'] and trial['attempt']==int(env['GITHUB_RUN_ATTEMPT']),'run')
-        result=trial
-        if trial['outcome']=='blocked':
-            require(trial['holds'] and trial['added']==trial['changed']==0 and not trial['resolved']
-                    and not env.get('HP_RELEASE_SHA'),'blocked')
-            result=dict(trial,mode=env['HP_MODE'])
-        elif env['HP_MODE']=='apply':
-            sha=env.get('HP_RELEASE_SHA')
-            if not sha:
-                current(site,head)
-                live(site,head)
-            if not sha and env.get('HP_DEFERRED')=='true':
-                result=awaiting_confirmation(trial,head)
-            else:
-                result=finish(trial,sha or head,'published' if sha else 'unchanged',True)
-        dump(root/'result.json',result)
+        def recheck():
+            current(site,head)
+            live(site,head)
+            current(site,head)
+        report=weekly.outcome(env,head,recheck)
+        stopped=weekly.decode(report)['state'] in weekly.STOP
+        label=weekly.notice(report,env['GITHUB_RUN_ID'],env['HP_STARTED'])
+        with open(env['GITHUB_OUTPUT'],'a') as f:
+            print('report='+label,'stopped='+str(stopped).lower(),sep='\n',file=f)
 
 if __name__=='__main__':
     try:
